@@ -163,6 +163,8 @@ def promoted_team_prior(history: pd.DataFrame, reference_date: pd.Timestamp, cfg
 def _fit_strengths(history: pd.DataFrame, reference_date: pd.Timestamp, cfg: dict) -> StrengthFit | None:
     mc = cfg.get("model_v12", {})
     min_history = int(mc.get("min_history_matches", 200))
+    # Enforce the cutoff here, not just in callers; same-day games are excluded.
+    history = history[pd.to_datetime(history["Date"]) < pd.Timestamp(reference_date)].sort_values("Date", kind="stable")
     if len(history) < min_history:
         return None
 
@@ -239,7 +241,7 @@ def _fit_strengths(history: pd.DataFrame, reference_date: pd.Timestamp, cfg: dic
         return float(nll_h + nll_a + penalty)
 
     result = minimize(objective, x0, method="L-BFGS-B", options={"maxiter": 500, "ftol": 1e-9})
-    if not result.success and not np.isfinite(result.fun):
+    if not result.success or not np.isfinite(result.fun) or not np.isfinite(result.x).all():
         return None
 
     theta = result.x

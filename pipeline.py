@@ -140,13 +140,70 @@ def _num(value: object) -> float | None:
         return None
 
 
+def _archived_understat_epl(start_year: int) -> pd.DataFrame:
+    """Read an independent historical mirror of Understat's published EPL xG."""
+    from io import BytesIO
+
+    url = f"https://www.xgtables.io/history/epl/{start_year}/fixtures.csv"
+    response = requests.get(url, timeout=45)
+    response.raise_for_status()
+    source = pd.read_csv(BytesIO(response.content))
+    required = {"date", "home", "away", "score", "understat_id",
+                "home_published_xg", "away_published_xg"}
+    if not required.issubset(source.columns):
+        raise ValueError(f"Historical xG archive missing columns: {sorted(required - set(source.columns))}")
+    scores = source["score"].astype(str).str.extract(r"^\s*(\d+)\s*[-–—:]\s*(\d+)\s*$")
+    df = pd.DataFrame({
+        "Season": season_label(start_year),
+        "Date": pd.to_datetime(source["date"], errors="coerce", utc=True).dt.tz_localize(None).dt.normalize(),
+        "HomeTeam": source["home"].map(normalize_team),
+        "AwayTeam": source["away"].map(normalize_team),
+        "Understat_FTHG": pd.to_numeric(scores[0], errors="coerce"),
+        "Understat_FTAG": pd.to_numeric(scores[1], errors="coerce"),
+        "Home_xG": pd.to_numeric(source["home_published_xg"], errors="coerce"),
+        "Away_xG": pd.to_numeric(source["away_published_xg"], errors="coerce"),
+        "UnderstatMatchId": source["understat_id"],
+    })
+    key = ["Season", "Date", "HomeTeam", "AwayTeam"]
+    # Complete EPL historical seasons contain 380 distinct fixtures.
+    if (len(df) != 380 or df.duplicated(key).any()
+            or df["UnderstatMatchId"].duplicated().any()
+            or df[["Date", "Understat_FTHG", "Understat_FTAG", "UnderstatMatchId"]].isna().any().any()
+            or source[["home", "away"]].isna().any().any()
+            or not df["Date"].dt.year.isin([start_year, start_year + 1]).all()
+            or (df[["Home_xG", "Away_xG"]] < 0).any().any()
+            or df[["Home_xG", "Away_xG"]].notna().all(axis=1).sum() < 375):
+        raise ValueError(f"Historical EPL archive failed integrity checks for {start_year}")
+    df = df.dropna(subset=["Home_xG", "Away_xG"])
+    return df.sort_values(key).reset_index(drop=True)
+
+
 def fetch_understat_xg(start_year: int, raw_dir: str, league: str = "EPL") -> pd.DataFrame:
     print(f"  Understat {league} {season_label(start_year)} league match data")
-    with UnderstatClient() as client:
-        matches = client.league(league=league).get_match_data(season=str(start_year))
-
-    if not matches:
-        raise RuntimeError(f"Understat returned no {league} match data for {start_year}")
+    out = Path(raw_dir) / f"understat_{league}_{season_code(start_year)}.csv"
+    for attempt in range(1, 3):
+        try:
+            with UnderstatClient() as client:
+                matches = client.league(league=league).get_match_data(season=str(start_year), timeout=30)
+            if not isinstance(matches, list) or not matches:
+                raise ValueError("Understat returned no match data")
+            break
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            print(f"WARNING: Understat {league} {start_year} attempt {attempt}/2 failed: {exc}")
+            if attempt == 1:
+                time.sleep(3)
+    else:
+        # The archive preserves Understat's published match xG, not another
+        # provider's xG or shot-summed estimates. Never use it for live seasons.
+        if league == "EPL" and 2017 <= start_year <= 2025:
+            try:
+                df = _archived_understat_epl(start_year)
+                df.to_csv(out, index=False)
+                print(f"WARNING: using archived Understat published xG for EPL {start_year}: {len(df)} matches")
+                return df
+            except (requests.RequestException, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f"Understat and historical archive unavailable for EPL {start_year}") from exc
+        raise RuntimeError(f"Understat unavailable for {league} {start_year}; no approved historical archive for this season")
 
     rows = []
     for m in matches:

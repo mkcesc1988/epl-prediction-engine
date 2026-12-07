@@ -53,6 +53,12 @@ def _estimate_rho(history: list[tuple[float, float, int, int]], cfg: dict) -> fl
 
 
 def _score_matrix(lam_h: float, lam_a: float, rho: float, max_goal: int) -> np.ndarray:
+    if not all(math.isfinite(v) for v in (lam_h, lam_a, rho)) or min(lam_h, lam_a) <= 0 or max_goal < 1:
+        raise ValueError("Invalid Dixon-Coles parameters")
+    # All four low-score correction factors must remain non-negative.
+    lower = max(-1.0 / lam_h, -1.0 / lam_a)
+    upper = min(1.0, 1.0 / (lam_h * lam_a))
+    rho = float(np.clip(rho, lower + 1e-12, upper - 1e-12))
     matrix = np.zeros((max_goal + 1, max_goal + 1), dtype=float)
     for h in range(max_goal + 1):
         ph = _poisson_pmf(h, lam_h)

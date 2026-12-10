@@ -335,11 +335,25 @@ def build_daily_predictions(cfg: dict) -> pd.DataFrame:
         if learned:
             print(f"Reconciled fixture team names: {learned}")
 
-    today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    now = pd.Timestamp.now(tz="UTC")
+    today = now.tz_localize(None).normalize()
+    if league == "EPL":
+        kickoff = pd.to_datetime(fixtures_all["KickoffUTC"], utc=True, errors="coerce")
+        # Do not select already-started matches, even if FPL has not marked them finished.
+        upcoming = kickoff.gt(now) & kickoff.le(now + pd.Timedelta(days=horizon_days))
+        # Refuse stale current-season training rather than publish misleading predictions.
+        completed = fixtures_all[fixtures_all["Finished"] & kickoff.lt(now - pd.Timedelta(days=2))]
+        expected = set(zip(completed["HomeTeam"], completed["AwayTeam"]))
+        observed = set(zip(current_completed["HomeTeam"], current_completed["AwayTeam"]))
+        missing = expected - observed
+        if missing:
+            raise RuntimeError(f"Current-season xG missing for {len(missing)} finished EPL matches older than 48h: {sorted(missing)}")
+    else:
+        upcoming = (fixtures_all["Date"] >= today) & (fixtures_all["Date"] <= today + pd.Timedelta(days=horizon_days))
     fixtures = fixtures_all[
         (~fixtures_all["Finished"])
-        & (fixtures_all["Date"] >= today)
-        & (fixtures_all["Date"] <= today + pd.Timedelta(days=horizon_days))
+        & (~fixtures_all["Started"])
+        & upcoming
     ].copy()
 
     if fixtures.empty:
@@ -355,6 +369,7 @@ def build_daily_predictions(cfg: dict) -> pd.DataFrame:
             print(f"Predicting full EPL Gameweek {next_gw}: {len(fixtures)} fixtures")
 
     reference_date = fixtures["Date"].min()
+    history = history[pd.to_datetime(history["Date"]) < reference_date].copy()
     fit = _fit_strengths(history, reference_date, cfg)
     if fit is None:
         raise RuntimeError("V1.2 could not fit enough historical matches for daily predictions")

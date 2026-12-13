@@ -189,10 +189,20 @@ def main() -> None:
     print("Building master database...")
     master = build_master(cfg)
     print(f"Master rows: {len(master)}")
+    # An outage must not result in a successful but invalid A/B comparison.
+    for season, games in master.groupby("Season"):
+        played = games.dropna(subset=["FTHG", "FTAG"])
+        if played.empty:
+            raise RuntimeError(f"No completed matches in {season}")
+        xg_coverage = played[["Home_xG", "Away_xG"]].notna().all(axis=1).mean()
+        print(f"{season}: completed matches={len(played)}, paired xG coverage={xg_coverage:.1%}")
+        if xg_coverage < 0.95:
+            raise RuntimeError(f"Insufficient historical xG coverage in {season}: {xg_coverage:.1%}")
     detail, summary = run_backtest(master, cfg)
     if summary.empty:
-        print("No matches scored.")
-        return
+        raise RuntimeError("No matches scored; refusing to publish an empty backtest.")
+    if not detail["Mkt_RPS"].notna().any():
+        raise RuntimeError("No valid historical 1X2 odds; market comparison cannot be evaluated.")
     detail.to_csv(out_dir / "bias_fix_backtest_detail.csv", index=False)
     summary.to_csv(out_dir / "bias_fix_backtest_summary.csv", index=False)
     pd.set_option("display.width", 250)
